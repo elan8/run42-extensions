@@ -9,5 +9,6 @@ SECTIONS {
         LONG(Reset);
     } > FLASH
     .text : { *(.text*) *(.rodata*) } > FLASH
+    .bss (NOLOAD) : { *(.bss*) *(COMMON) } > RAM
     /DISCARD/ : { *(.ARM.exidx*) *(.note.gnu.build-id*) }
 }
