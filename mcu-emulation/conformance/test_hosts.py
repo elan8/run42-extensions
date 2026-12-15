@@ -34,7 +34,7 @@ def run_host(backend: str, image: Path, binary: Path | None = None) -> None:
     assert opened["ok"] and opened["protocol"] == 2 and opened["version"], opened
     expected = {"digital-gpio", "read-word", "elf-symbols"}
     if labwired:
-        expected.add("analog-pad-input")
+        expected.update({"analog-pad-input", "output-change-time"})
     assert set(opened["capabilities"]) == expected, opened
     assert symbol["ok"] and 0x08000000 <= symbol["address"] < 0x08100000, symbol
     for tick, (result, level) in enumerate(zip(results, levels, strict=True), start=1):
@@ -77,6 +77,34 @@ def check_analog(host: Path, image: Path) -> None:
     print("labwired: five analog ADC checkpoints and pinned upstream revision")
 
 
+def check_change_time(host: Path, image: Path) -> None:
+    """The probe mirrors PA0 to PD12 in a tight loop: a flipped input shows as an output change early in the step."""
+    system = ROOT / ".cache/labwired/configs/systems/nucleo-f407.yaml"
+    open_request = {"cmd": "open", "image": str(image), "system": str(system), "tick_interval": 16}
+    levels = [True, True, False]
+    steps = [
+        {"cmd": "step", "ns": 100_000, "gpio": [["PA0", level]], "pads": [], "read": [GPIOD_ODR],
+         "read_gpio": ["PD12"], "watch": [GPIOD_ODR], "watch_gpio": ["PD12"], "watch_resolution_ns": 100}
+        for level in levels
+    ]
+    plain = {"cmd": "step", "ns": 100_000, "gpio": [["PA0", True]], "pads": [], "read": [GPIOD_ODR]}
+    opened, *results, unwatched, closed = exchange(host, [open_request, *steps, plain, {"cmd": "close"}])
+    assert opened["ok"] and closed["ok"], (opened, closed)
+    for tick, (result, level) in enumerate(zip(results, levels, strict=True)):
+        start = tick * 100_000
+        assert result["ok"] and result["levels"] == [level], result
+        changed = levels[tick - 1] != level if tick else level
+        for field in ("changed_ns", "changed_gpio_ns"):
+            [time] = result[field]
+            if changed:
+                # The loop takes well under 10 us to see the input and write the output.
+                assert time is not None and start < time <= start + 10_000 and time % 100 == 0, result
+            else:
+                assert time is None, result
+    assert unwatched["ok"] and unwatched["changed_ns"] == [] and unwatched["changed_gpio_ns"] == [], unwatched
+    print("labwired: output change times for a flipped input, none without a change")
+
+
 def compile_probe(elf: Path, *flags: str) -> None:
     subprocess.run(
         ["rustc", "--target", "thumbv7em-none-eabihf", "--edition", "2021",
@@ -104,3 +132,4 @@ if __name__ == "__main__":
                 suffix = ".exe" if os.name == "nt" else ""
                 host = args.host or CATEGORY / "labwired/target/release" / f"run42-elf-host{suffix}"
                 check_analog(host, analog_elf)
+                check_change_time(host, elf)

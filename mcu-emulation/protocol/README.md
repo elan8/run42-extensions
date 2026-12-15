@@ -19,9 +19,18 @@ advances the virtual clock, and then returns observations in request order. A
 zero-duration step can sample the initial state. LabWired quantizes elapsed time
 to whole emulator cycles. Renode measures elapsed time through External Control.
 
+A `step` may also carry `watch` (an array of word addresses), `watch_gpio` (an
+array of pads) and `watch_resolution_ns` (a positive integer, default 1000). A
+host that advertises `output-change-time` then advances the step in intervals of
+that length and adds `changed_ns` and `changed_gpio_ns` to the reply: for each
+watched output, in request order, the virtual time at the end of the interval in
+which it first differed from its value at the start of the step, or `null` if it
+did not change. A client applies an output from that time, as the firmware wrote
+it then. Hosts without the capability ignore these fields.
+
 When present, `capabilities` is an array of strings. Both hosts advertise
 `digital-gpio`, `read-word`, and `elf-symbols`. LabWired also advertises
-`analog-pad-input`. Pin names and valid addresses depend on the board. LabWired
+`analog-pad-input` and `output-change-time`. Pin names and valid addresses depend on the board. LabWired
 takes a system YAML and Renode takes a platform description. Both reject
 unsupported pins or bindings. The same request and reply shape works for clients
 that do not read the optional capability field.
