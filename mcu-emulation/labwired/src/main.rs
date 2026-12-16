@@ -8,7 +8,10 @@
 //! * `{"cmd":"symbol","name":NAME}` resolves a firmware symbol. Reply: `address`.
 //! * `{"cmd":"step","ns":N,"pads":[[PAD,MILLIVOLTS],...],"gpio":[[PAD,LEVEL],...],"read":[ADDRESS,...],"read_gpio":[PAD,...]}`
 //!   applies the inputs, advances the firmware by N nanoseconds, and samples the words and GPIO levels.
-//!   Reply: `values`, `levels`, `time_ns`, `cycles`.
+//!   Optional `watch` (word addresses), `watch_gpio` (pins) and `watch_resolution_ns` (default 1000) time the first
+//!   change of each watched output within the step. Reply: `values`, `levels`, `time_ns`, `cycles`, and `changed_ns`
+//!   and `changed_gpio_ns`: for each watched output, the virtual time at the end of the resolution interval in which
+//!   it first changed, or null.
 //! * `{"cmd":"close"}` ends the session.
 //!
 //! Simulated time is exact: the cycle count after a step is the total nanoseconds times the clock rate,
@@ -98,15 +101,61 @@ fn step(session: &mut Session, request: &Value) -> Result<Value> {
             }
         }
     }
+    let start_ns = session.nanoseconds;
     session.nanoseconds += request["ns"]
         .as_u64()
         .ok_or_else(|| anyhow!("`ns` must be an integer"))? as u128;
     let target = u64::try_from(session.nanoseconds * session.hz / 1_000_000_000)?;
+    // Watched outputs: words and GPIO levels whose first change in the step is timed, so that a client can apply each
+    // output from when the firmware wrote it rather than from the end of the step.
+    let watch = addresses(&request["watch"])?;
+    let watch_gpio = pins(&request["watch_gpio"])?;
+    let resolution = match request.get("watch_resolution_ns") {
+        None | Some(Value::Null) => 1_000u128,
+        Some(value) => value
+            .as_u64()
+            .filter(|&ns| ns > 0)
+            .ok_or_else(|| anyhow!("`watch_resolution_ns` must be a positive integer"))?
+            as u128,
+    };
+    let initial_words = watch
+        .iter()
+        .map(|&address| session.machine.bus.read_u32(address))
+        .collect::<Result<Vec<_>, _>>()?;
+    let initial_levels = watch_gpio
+        .iter()
+        .map(|pin| level(session, pin))
+        .collect::<Result<Vec<_>>>()?;
+    let mut changed_words: Vec<Option<u64>> = vec![None; watch.len()];
+    let mut changed_levels: Vec<Option<u64>> = vec![None; watch_gpio.len()];
+    let watching = !watch.is_empty() || !watch_gpio.is_empty();
+    let mut chunk_end_ns = start_ns;
     while session.machine.total_cycles < target {
-        let left = target - session.machine.total_cycles;
-        session
-            .machine
-            .advance(AdvanceRequest::run(None).with_cycle_limit(left))?;
+        let limit = if watching {
+            chunk_end_ns = (chunk_end_ns + resolution).min(session.nanoseconds);
+            u64::try_from(chunk_end_ns * session.hz / 1_000_000_000)?.min(target)
+        } else {
+            target
+        };
+        while session.machine.total_cycles < limit {
+            let left = limit - session.machine.total_cycles;
+            session
+                .machine
+                .advance(AdvanceRequest::run(None).with_cycle_limit(left))?;
+        }
+        if watching {
+            let at = u64::try_from(chunk_end_ns)?;
+            for (index, &address) in watch.iter().enumerate() {
+                if changed_words[index].is_none() && session.machine.bus.read_u32(address)? != initial_words[index] {
+                    changed_words[index] = Some(at);
+                }
+            }
+            for (index, pin) in watch_gpio.iter().enumerate() {
+                if changed_levels[index].is_none() && level(session, pin)? != initial_levels[index] {
+                    changed_levels[index] = Some(at);
+                }
+            }
+        }
     }
     let mut values = vec![];
     for address in request["read"]
@@ -128,15 +177,40 @@ fn step(session: &mut Session, request: &Value) -> Result<Value> {
     let mut levels = vec![];
     if let Some(pins) = request.get("read_gpio") {
         for pin in serde_json::from_value::<Vec<String>>(pins.clone())? {
-            let (address, bit) = SystemBus::resolve_pin_idr_pub(&session.machine.bus, &pin)
-                .with_context(|| format!("the board cannot observe GPIO {pin}"))?;
-            levels.push(session.machine.bus.read_u32(address)? & (1 << bit) != 0);
+            levels.push(level(session, &pin)?);
         }
     }
     Ok(json!({
         "ok": true, "values": values, "levels": levels, "time_ns": u64::try_from(session.nanoseconds)?,
-        "cycles": session.machine.total_cycles
+        "cycles": session.machine.total_cycles, "changed_ns": changed_words, "changed_gpio_ns": changed_levels
     }))
+}
+
+/// Word addresses from an optional array.
+fn addresses(value: &Value) -> Result<Vec<u64>> {
+    match value {
+        Value::Null => Ok(vec![]),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| item.as_u64().ok_or_else(|| anyhow!("an address is an integer")))
+            .collect(),
+        _ => bail!("a list of addresses must be an array"),
+    }
+}
+
+/// Pin names from an optional array.
+fn pins(value: &Value) -> Result<Vec<String>> {
+    match value {
+        Value::Null => Ok(vec![]),
+        _ => Ok(serde_json::from_value(value.clone())?),
+    }
+}
+
+/// The input data level of a GPIO pin.
+fn level(session: &mut Session, pin: &str) -> Result<bool> {
+    let (address, bit) = SystemBus::resolve_pin_idr_pub(&session.machine.bus, pin)
+        .with_context(|| format!("the board cannot observe GPIO {pin}"))?;
+    Ok(session.machine.bus.read_u32(address)? & (1 << bit) != 0)
 }
 
 fn handle(session: &mut Option<Session>, request: &Value) -> Result<Value> {
@@ -147,7 +221,7 @@ fn handle(session: &mut Option<Session>, request: &Value) -> Result<Value> {
             let reply = json!({
                 "ok": true, "protocol": 2, "version": pin["revision"], "cpu_hz": opened.hz as u64,
                 "resources": [opened.chip_path],
-                "capabilities": ["digital-gpio", "read-word", "elf-symbols", "analog-pad-input"]
+                "capabilities": ["digital-gpio", "read-word", "elf-symbols", "analog-pad-input", "output-change-time"]
             });
             *session = Some(opened);
             Ok(reply)
